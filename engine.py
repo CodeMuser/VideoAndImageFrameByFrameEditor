@@ -1,32 +1,38 @@
 import math
+import os
+import subprocess
+import tempfile
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, Union
 
 import cv2
 import imageio
+import imageio_ffmpeg
 import numpy as np
 
+from detectors import (
+    AIRemoveRule,
+    ColorRemoveRule,
+    TemplateRemoveRule,
+    detect_ai_mask,
+    detect_color_mask,
+    detect_template_mask,
+    hex_to_bgr,
+    rotate_bgra,
+)
+from inpainter import InpaintConfig, inpaint_and_blend
+
 
 # ---------------------------------------------------------------------------
-# Helpers: Colors, Shapes & Geometry
+# Shape & Overlay Helpers
 # ---------------------------------------------------------------------------
 
-def hex_to_bgr(hex_color: str) -> Tuple[int, int, int]:
-    """Convert '#RRGGBB' to OpenCV (B, G, R)."""
-    hex_color = hex_color.lstrip("#")
-    r = int(hex_color[0:2], 16)
-    g = int(hex_color[2:4], 16)
-    b = int(hex_color[4:6], 16)
-    return (b, g, r)
-
-
-def create_shape_bgra(shape: str, hex_color: str, size: int = 200) -> np.ndarray:
-    """Create a transparent BGRA image containing a crisp anti-aliased shape."""
+def create_shape_bgra(shape: str, hex_color: str, size: int = 220) -> np.ndarray:
     canvas = np.zeros((size, size, 4), dtype=np.uint8)
     bgr = hex_to_bgr(hex_color)
     bgra = (bgr[0], bgr[1], bgr[2], 255)
     cx, cy = size // 2, size // 2
-    radius = int(size * 0.45)
+    radius = int(size * 0.44)
 
     if shape == "Star":
         pts = []
@@ -36,14 +42,11 @@ def create_shape_bgra(shape: str, hex_color: str, size: int = 200) -> np.ndarray
             r = radius if i % 2 == 0 else inner_r
             pts.append([int(cx + r * math.cos(angle)), int(cy + r * math.sin(angle))])
         cv2.fillPoly(canvas, [np.array(pts, dtype=np.int32)], bgra, lineType=cv2.LINE_AA)
-
     elif shape == "Circle":
         cv2.circle(canvas, (cx, cy), radius, bgra, -1, lineType=cv2.LINE_AA)
-
     elif shape == "Square":
         pad = int(size * 0.1)
         cv2.rectangle(canvas, (pad, pad), (size - pad, size - pad), bgra, -1, lineType=cv2.LINE_AA)
-
     elif shape == "Triangle":
         pts = np.array([
             [cx, cy - radius],
@@ -56,52 +59,26 @@ def create_shape_bgra(shape: str, hex_color: str, size: int = 200) -> np.ndarray
 
 
 def load_image_as_bgra(pil_image) -> np.ndarray:
-    """Convert a PIL image (RGB or RGBA) into an OpenCV BGRA numpy array."""
     rgba = np.array(pil_image.convert("RGBA"))
     return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
 
 
 def interpolate(start: float, end: float, t: float, mode: str = "Linear") -> float:
-    """Interpolate a value dynamically based on normalized frame progress t in [0, 1]."""
     t = max(0.0, min(1.0, t))
     if mode == "Ease In-Out":
         eased = 0.5 - 0.5 * math.cos(math.pi * t)
         return start + (end - start) * eased
-    elif mode == "Pulse (Grow & Shrink)":
-        pulse = math.sin(math.pi * t)
-        return start + (end - start) * pulse
+    if mode == "Pulse (Grow & Shrink)":
+        return start + (end - start) * math.sin(math.pi * t)
     return start + (end - start) * t
 
 
 def transform_bgra(img_bgra: np.ndarray, scale: float, angle_deg: float) -> np.ndarray:
-    """Resize and rotate a BGRA image without clipping corners."""
     h, w = img_bgra.shape[:2]
-    new_w = max(2, int(w * scale))
-    new_h = max(2, int(h * scale))
+    nw, nh = max(2, int(w * scale)), max(2, int(h * scale))
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-    resized = cv2.resize(img_bgra, (new_w, new_h), interpolation=interp)
-
-    if abs(angle_deg) < 0.01:
-        return resized
-
-    cx, cy = new_w / 2.0, new_h / 2.0
-    mat = cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
-    cos_v = abs(mat[0, 0])
-    sin_v = abs(mat[0, 1])
-
-    bound_w = int((new_h * sin_v) + (new_w * cos_v))
-    bound_h = int((new_h * cos_v) + (new_w * sin_v))
-    mat[0, 2] += (bound_w / 2.0) - cx
-    mat[1, 2] += (bound_h / 2.0) - cy
-
-    return cv2.warpAffine(
-        resized,
-        mat,
-        (bound_w, bound_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
-    )
+    resized = cv2.resize(img_bgra, (nw, nh), interpolation=interp)
+    return rotate_bgra(resized, angle_deg)
 
 
 def overlay_bgra(
@@ -110,18 +87,14 @@ def overlay_bgra(
     center_x: int,
     center_y: int,
     opacity: float = 1.0,
+    edge_softness: int = 1,
 ) -> np.ndarray:
-    """Alpha-blend a BGRA overlay onto a BGR frame at (center_x, center_y)."""
     out = frame_bgr.copy()
     fh, fw = out.shape[:2]
     oh, ow = overlay.shape[:2]
 
-    x1 = int(center_x - ow // 2)
-    y1 = int(center_y - oh // 2)
-    x2 = x1 + ow
-    y2 = y1 + oh
-
-    # Clip to frame boundaries
+    x1, y1 = int(center_x - ow // 2), int(center_y - oh // 2)
+    x2, y2 = x1 + ow, y1 + oh
     fx1, fy1 = max(0, x1), max(0, y1)
     fx2, fy2 = min(fw, x2), min(fh, y2)
     if fx1 >= fx2 or fy1 >= fy2:
@@ -129,22 +102,28 @@ def overlay_bgra(
 
     ox1, oy1 = fx1 - x1, fy1 - y1
     ox2, oy2 = ox1 + (fx2 - fx1), oy1 + (fy2 - fy1)
-
     ov_crop = overlay[oy1:oy2, ox1:ox2]
     roi = out[fy1:fy2, fx1:fx2]
 
-    alpha = (ov_crop[:, :, 3:4].astype(np.float32) / 255.0) * float(opacity)
+    alpha_2d = (ov_crop[:, :, 3].astype(np.float32) / 255.0) * float(opacity)
+    if edge_softness > 0 and min(alpha_2d.shape[:2]) > 5:
+        k = edge_softness * 2 + 1
+        alpha_2d = cv2.GaussianBlur(alpha_2d, (k, k), 0)
+
+    alpha = alpha_2d[:, :, None]
     blended = alpha * ov_crop[:, :, :3].astype(np.float32) + (1.0 - alpha) * roi.astype(np.float32)
     out[fy1:fy2, fx1:fx2] = np.clip(blended, 0, 255).astype(np.uint8)
     return out
 
 
 # ---------------------------------------------------------------------------
-# Configuration Dataclasses
+# Multi-Layer Add Config & Unified Pipeline
 # ---------------------------------------------------------------------------
 
 @dataclass
-class AddConfig:
+class AddLayer:
+    layer_id: str
+    name: str
     overlay_bgra: np.ndarray
     start_frame: int
     end_frame: int
@@ -152,221 +131,129 @@ class AddConfig:
     end_x_pct: float = 0.5
     start_y_pct: float = 0.5
     end_y_pct: float = 0.5
-    start_scale: float = 0.2
-    end_scale: float = 1.2
+    start_scale: float = 0.20
+    end_scale: float = 0.90
     start_angle: float = 0.0
-    end_angle: float = 180.0
+    end_angle: float = 0.0
     opacity: float = 1.0
     easing: str = "Linear"
+    edge_softness: int = 1
+    enabled: bool = True
 
 
-@dataclass
-class RemoveTemplateConfig:
-    template_bgra: np.ndarray
-    start_frame: int
-    end_frame: int
-    min_scale: float = 0.2
-    max_scale: float = 1.5
-    scale_steps: int = 18
-    threshold: float = 0.65
-    dilate_px: int = 6
-    inpaint_radius: int = 5
-    inpaint_method: str = "TELEA"
-    search_downscale: float = 0.75
-    debug_overlay: bool = False
+RemoveRule = Union[TemplateRemoveRule, ColorRemoveRule, AIRemoveRule]
 
 
-@dataclass
-class RemoveColorConfig:
-    hex_color: str
-    start_frame: int
-    end_frame: int
-    hue_tol: int = 15
-    sat_tol: int = 70
-    val_tol: int = 70
-    min_area: int = 100
-    dilate_px: int = 6
-    inpaint_radius: int = 5
-    inpaint_method: str = "TELEA"
-    debug_overlay: bool = False
-
-
-# ---------------------------------------------------------------------------
-# Frame-by-Frame Operations
-# ---------------------------------------------------------------------------
-
-def apply_add_to_frame(frame_bgr: np.ndarray, frame_idx: int, cfg: AddConfig) -> np.ndarray:
-    """Dynamically transform and overlay an object/shape on a single frame."""
-    if frame_idx < cfg.start_frame or frame_idx > cfg.end_frame:
-        return frame_bgr
-
-    span = max(1, cfg.end_frame - cfg.start_frame)
-    t = (frame_idx - cfg.start_frame) / span
-    fh, fw = frame_bgr.shape[:2]
-
-    cx = int(interpolate(cfg.start_x_pct, cfg.end_x_pct, t, cfg.easing) * fw)
-    cy = int(interpolate(cfg.start_y_pct, cfg.end_y_pct, t, cfg.easing) * fh)
-    scale = interpolate(cfg.start_scale, cfg.end_scale, t, cfg.easing)
-    angle = interpolate(cfg.start_angle, cfg.end_angle, t, cfg.easing)
-
-    transformed = transform_bgra(cfg.overlay_bgra, scale=scale, angle_deg=angle)
-    return overlay_bgra(frame_bgr, transformed, cx, cy, opacity=cfg.opacity)
-
-
-def apply_remove_template_to_frame(
-    frame_bgr: np.ndarray, frame_idx: int, cfg: RemoveTemplateConfig
+def process_single_frame(
+    frame_bgr: np.ndarray,
+    frame_idx: int,
+    remove_rules: List[RemoveRule],
+    inpaint_cfg: InpaintConfig,
+    add_layers: List[AddLayer],
+    bg_plate: Optional[np.ndarray] = None,
+    show_removal_debug: bool = False,
+    show_add_guides: bool = False,
+    selected_add_id: Optional[str] = None,
 ) -> np.ndarray:
-    """Detect a structure across multiple scales and inpaint it out."""
-    if frame_idx < cfg.start_frame or frame_idx > cfg.end_frame:
-        return frame_bgr
+    """
+    Full frame-by-frame pipeline:
+      1. Run all active removal rules -> combine all small/big instance masks.
+      2. Reconstruct & seamlessly blend background.
+      3. Composite all enabled dynamic Add layers in stack order.
+    """
+    out = frame_bgr.copy()
+    fh, fw = out.shape[:2]
 
-    fh, fw = frame_bgr.shape[:2]
-    ds = max(0.25, min(1.0, cfg.search_downscale))
-    search_frame = (
-        cv2.resize(frame_bgr, (int(fw * ds), int(fh * ds)), interpolation=cv2.INTER_AREA)
-        if ds < 1.0
-        else frame_bgr
-    )
-    sfh, sfw = search_frame.shape[:2]
+    # --- Stage 1: Multi-Object / Multi-Rule Removal ---
+    combined_mask = np.zeros((fh, fw), dtype=np.uint8)
+    all_detections = []
 
-    tmpl_bgr = cfg.template_bgra[:, :, :3]
-    tmpl_alpha = cfg.template_bgra[:, :, 3]
-    has_transparency = int(np.min(tmpl_alpha)) < 250
-    base_mask = (tmpl_alpha > 127).astype(np.uint8) * 255 if has_transparency else None
-    th_orig, tw_orig = tmpl_bgr.shape[:2]
-
-    best_score = -1.0
-    best_match = None  # (x, y, w, h, resized_mask_or_None)
-
-    scales = np.linspace(cfg.min_scale, cfg.max_scale, max(2, cfg.scale_steps))
-    for s in scales:
-        tw = int(tw_orig * s * ds)
-        th = int(th_orig * s * ds)
-        if tw < 8 or th < 8 or tw >= sfw or th >= sfh:
+    for rule in remove_rules:
+        if frame_idx < rule.start_frame or frame_idx > rule.end_frame:
+            continue
+        if isinstance(rule, TemplateRemoveRule):
+            m, dets = detect_template_mask(out, rule)
+        elif isinstance(rule, ColorRemoveRule):
+            m, dets = detect_color_mask(out, rule)
+        elif isinstance(rule, AIRemoveRule):
+            m, dets = detect_ai_mask(out, rule)
+        else:
             continue
 
-        t_resized = cv2.resize(tmpl_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+        combined_mask = cv2.bitwise_or(combined_mask, m)
+        all_detections.extend(dets)
 
-        if has_transparency and base_mask is not None:
-            m_resized = cv2.resize(base_mask, (tw, th), interpolation=cv2.INTER_NEAREST)
-            mask_3ch = cv2.merge([m_resized, m_resized, m_resized])
-            # TM_SQDIFF_NORMED works reliably with masks even for solid-color shapes
-            res = cv2.matchTemplate(search_frame, t_resized, cv2.TM_SQDIFF_NORMED, mask=mask_3ch)
-            res = np.nan_to_num(res, nan=1.0, posinf=1.0, neginf=1.0)
-            min_val, _, min_loc, _ = cv2.minMaxLoc(res)
-            score = 1.0 - float(min_val)
-            loc = min_loc
+    if np.any(combined_mask):
+        if show_removal_debug:
+            # Red translucent mask + green boxes showing every detected small/big instance
+            red_layer = out.copy()
+            red_layer[combined_mask > 0] = (0, 0, 255)
+            out = cv2.addWeighted(out, 0.55, red_layer, 0.45, 0)
+            for det in all_detections:
+                x1, y1, x2, y2 = det["box"]
+                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    out,
+                    det["label"],
+                    (x1, max(18, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (0, 255, 0),
+                    1,
+                    cv2.LINE_AA,
+                )
         else:
-            res = cv2.matchTemplate(search_frame, t_resized, cv2.TM_CCOEFF_NORMED)
-            res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            score = float(max_val)
-            loc = max_loc
+            out = inpaint_and_blend(out, combined_mask, inpaint_cfg, bg_plate=bg_plate)
 
-        if score > best_score:
-            best_score = score
-            best_match = (loc[0], loc[1], tw, th, s)
+    # --- Stage 2: Multi-Layer Dynamic Add ---
+    for idx, layer in enumerate(add_layers, start=1):
+        if not layer.enabled:
+            continue
+        if frame_idx < layer.start_frame or frame_idx > layer.end_frame:
+            continue
 
-    if best_match is None or best_score < cfg.threshold:
-        return frame_bgr
+        span = max(1, layer.end_frame - layer.start_frame)
+        t = (frame_idx - layer.start_frame) / span
 
-    # Map detected region back to full-resolution coordinates
-    sx, sy, stw, sth, matched_scale = best_match
-    x1 = max(0, int(sx / ds))
-    y1 = max(0, int(sy / ds))
-    full_w = max(4, int(tw_orig * matched_scale))
-    full_h = max(4, int(th_orig * matched_scale))
-    x2 = min(fw, x1 + full_w)
-    y2 = min(fh, y1 + full_h)
+        cx = int(interpolate(layer.start_x_pct, layer.end_x_pct, t, layer.easing) * fw)
+        cy = int(interpolate(layer.start_y_pct, layer.end_y_pct, t, layer.easing) * fh)
+        scale = interpolate(layer.start_scale, layer.end_scale, t, layer.easing)
+        angle = interpolate(layer.start_angle, layer.end_angle, t, layer.easing)
 
-    removal_mask = np.zeros((fh, fw), dtype=np.uint8)
-    if has_transparency and base_mask is not None:
-        m_full = cv2.resize(base_mask, (full_w, full_h), interpolation=cv2.INTER_NEAREST)
-        removal_mask[y1:y2, x1:x2] = m_full[: (y2 - y1), : (x2 - x1)]
-    else:
-        removal_mask[y1:y2, x1:x2] = 255
-
-    if cfg.dilate_px > 0:
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (cfg.dilate_px * 2 + 1, cfg.dilate_px * 2 + 1)
+        transformed = transform_bgra(layer.overlay_bgra, scale=scale, angle_deg=angle)
+        out = overlay_bgra(
+            out,
+            transformed,
+            cx,
+            cy,
+            opacity=layer.opacity,
+            edge_softness=layer.edge_softness,
         )
-        removal_mask = cv2.dilate(removal_mask, kernel)
 
-    if cfg.debug_overlay:
-        vis = frame_bgr.copy()
-        vis[removal_mask > 0] = (0, 0, 255)  # Highlight detected area in red
-        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(
-            vis,
-            f"Match: {best_score:.2f} | Scale: {matched_scale:.2f}x",
-            (x1, max(20, y1 - 8)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (0, 255, 0),
-            2,
-        )
-        return vis
+        # Draw interactive placement markers & trajectory arrows in preview mode
+        if show_add_guides:
+            is_sel = layer.layer_id == selected_add_id
+            color = (0, 255, 255) if is_sel else (255, 220, 120)
+            sx, sy = int(layer.start_x_pct * fw), int(layer.start_y_pct * fh)
+            ex, ey = int(layer.end_x_pct * fw), int(layer.end_y_pct * fh)
+            cv2.arrowedLine(out, (sx, sy), (ex, ey), color, 2 if is_sel else 1, tipLength=0.12)
+            cv2.circle(out, (cx, cy), 6, color, -1)
+            cv2.putText(
+                out,
+                f"#{idx} {layer.name}",
+                (cx + 8, max(18, cy - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                color,
+                2 if is_sel else 1,
+                cv2.LINE_AA,
+            )
 
-    flag = cv2.INPAINT_TELEA if cfg.inpaint_method == "TELEA" else cv2.INPAINT_NS
-    return cv2.inpaint(frame_bgr, removal_mask, cfg.inpaint_radius, flag)
-
-
-def apply_remove_color_to_frame(
-    frame_bgr: np.ndarray, frame_idx: int, cfg: RemoveColorConfig
-) -> np.ndarray:
-    """Detect any structure matching a target color (any size/rotation) and inpaint it out."""
-    if frame_idx < cfg.start_frame or frame_idx > cfg.end_frame:
-        return frame_bgr
-
-    target_bgr = np.uint8([[list(hex_to_bgr(cfg.hex_color))]])
-    target_hsv = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2HSV)[0][0]
-    h, s, v = int(target_hsv[0]), int(target_hsv[1]), int(target_hsv[2])
-
-    hsv_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    s_low, s_high = max(0, s - cfg.sat_tol), min(255, s + cfg.sat_tol)
-    v_low, v_high = max(0, v - cfg.val_tol), min(255, v + cfg.val_tol)
-
-    # Handle OpenCV HSV hue wrap-around [0, 179] (important for red/magenta objects)
-    h_low = h - cfg.hue_tol
-    h_high = h + cfg.hue_tol
-    if h_low < 0:
-        m1 = cv2.inRange(hsv_frame, (0, s_low, v_low), (h_high, s_high, v_high))
-        m2 = cv2.inRange(hsv_frame, (180 + h_low, s_low, v_low), (179, s_high, v_high))
-        raw_mask = cv2.bitwise_or(m1, m2)
-    elif h_high > 179:
-        m1 = cv2.inRange(hsv_frame, (h_low, s_low, v_low), (179, s_high, v_high))
-        m2 = cv2.inRange(hsv_frame, (0, s_low, v_low), (h_high - 180, s_high, v_high))
-        raw_mask = cv2.bitwise_or(m1, m2)
-    else:
-        raw_mask = cv2.inRange(hsv_frame, (h_low, s_low, v_low), (h_high, s_high, v_high))
-
-    # Filter out small noise contours
-    contours, _ = cv2.findContours(raw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    clean_mask = np.zeros_like(raw_mask)
-    for cnt in contours:
-        if cv2.contourArea(cnt) >= cfg.min_area:
-            cv2.drawContours(clean_mask, [cnt], -1, 255, -1)
-
-    if not np.any(clean_mask):
-        return frame_bgr
-
-    if cfg.dilate_px > 0:
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (cfg.dilate_px * 2 + 1, cfg.dilate_px * 2 + 1)
-        )
-        clean_mask = cv2.dilate(clean_mask, kernel)
-
-    if cfg.debug_overlay:
-        vis = frame_bgr.copy()
-        vis[clean_mask > 0] = (0, 0, 255)
-        return vis
-
-    flag = cv2.INPAINT_TELEA if cfg.inpaint_method == "TELEA" else cv2.INPAINT_NS
-    return cv2.inpaint(frame_bgr, clean_mask, cfg.inpaint_radius, flag)
+    return out
 
 
 # ---------------------------------------------------------------------------
-# Video I/O & Pipeline Runner
+# Video I/O + Automatic Audio Preservation
 # ---------------------------------------------------------------------------
 
 def get_video_info(video_path: str) -> dict:
@@ -389,24 +276,42 @@ def read_single_frame(video_path: str, frame_idx: int) -> Optional[np.ndarray]:
     return frame if ok else None
 
 
-def process_video(
+def _mux_audio_from_source(silent_video: str, source_video: str, final_output: str) -> str:
+    """Copy audio stream from source_video into final_output using bundled FFmpeg."""
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i", silent_video,
+        "-i", source_video,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-shortest",
+        final_output,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0 and os.path.exists(final_output) and os.path.getsize(final_output) > 0:
+        os.remove(silent_video)
+        return final_output
+    os.replace(silent_video, final_output)
+    return final_output
+
+
+def render_video(
     input_path: str,
     output_path: str,
-    frame_processor: Callable[[np.ndarray, int], np.ndarray],
+    frame_fn: Callable[[np.ndarray, int], np.ndarray],
+    preserve_audio: bool = True,
     progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> str:
-    """Iterate frame-by-frame through a video, apply frame_processor, and export H.264 MP4."""
     cap = cv2.VideoCapture(input_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
 
-    writer = imageio.get_writer(
-        output_path,
-        fps=fps,
-        codec="libx264",
-        quality=8,
-        macro_block_size=None,
-    )
+    tmp_silent = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
+    writer = imageio.get_writer(tmp_silent, fps=fps, codec="libx264", quality=8, macro_block_size=None)
 
     idx = 0
     try:
@@ -414,39 +319,52 @@ def process_video(
             ok, frame_bgr = cap.read()
             if not ok:
                 break
-            modified_bgr = frame_processor(frame_bgr, idx)
-            modified_rgb = cv2.cvtColor(modified_bgr, cv2.COLOR_BGR2RGB)
-            writer.append_data(modified_rgb)
+            edited_bgr = frame_fn(frame_bgr, idx)
+            writer.append_data(cv2.cvtColor(edited_bgr, cv2.COLOR_BGR2RGB))
             idx += 1
-            if progress_callback and (idx % 3 == 0 or idx == total_frames):
+            if progress_callback and (idx % 2 == 0 or idx == total_frames):
                 progress_callback(min(idx, total_frames), total_frames)
     finally:
         cap.release()
         writer.close()
 
+    if preserve_audio:
+        return _mux_audio_from_source(tmp_silent, input_path, output_path)
+    os.replace(tmp_silent, output_path)
     return output_path
 
 
-def generate_sample_video(output_path: str, width: int = 640, height: int = 360, fps: int = 30, seconds: int = 4) -> str:
-    """Generate a clean test video with a moving background gradient for instant testing."""
+def generate_multi_star_demo_video(output_path: str, width: int = 640, height: int = 360, fps: int = 30, seconds: int = 4) -> str:
+    """Create a test video with 3 stars of different sizes moving/growing across a textured background."""
     total_frames = fps * seconds
     writer = imageio.get_writer(output_path, fps=fps, codec="libx264", quality=8, macro_block_size=None)
-    x_grid = np.linspace(0, 1, width, dtype=np.float32)
-    y_grid = np.linspace(0, 1, height, dtype=np.float32)
-    xv, yv = np.meshgrid(x_grid, y_grid)
+    xg = np.linspace(0, 1, width, dtype=np.float32)
+    yg = np.linspace(0, 1, height, dtype=np.float32)
+    xv, yv = np.meshgrid(xg, yg)
+
+    star_gold = create_shape_bgra("Star", "#FFD700", size=180)
+    star_red = create_shape_bgra("Star", "#FF4B4B", size=180)
 
     for i in range(total_frames):
-        phase = i / total_frames * 2 * math.pi
-        r = np.clip((40 + 60 * xv + 30 * math.sin(phase)) , 0, 255).astype(np.uint8)
-        g = np.clip((70 + 80 * yv + 25 * math.cos(phase)), 0, 255).astype(np.uint8)
-        b = np.clip((120 + 60 * (1 - xv)), 0, 255).astype(np.uint8)
-        frame_rgb = np.stack([r, g, b], axis=-1)
+        t = i / max(1, total_frames - 1)
+        r = np.clip(45 + 65 * xv + 20 * math.sin(t * 2 * math.pi), 0, 255).astype(np.uint8)
+        g = np.clip(80 + 70 * yv, 0, 255).astype(np.uint8)
+        b = np.clip(115 + 55 * (1 - xv), 0, 255).astype(np.uint8)
+        frame_bgr = np.stack([b, g, r], axis=-1)
 
-        # Draw a subtle moving grid so inpainting quality is easy to inspect
-        shift = (i * 2) % 40
-        frame_rgb[:, shift::40, :] = np.clip(frame_rgb[:, shift::40, :].astype(int) + 18, 0, 255).astype(np.uint8)
-        frame_rgb[shift::40, :, :] = np.clip(frame_rgb[shift::40, :, :].astype(int) + 18, 0, 255).astype(np.uint8)
-        writer.append_data(frame_rgb)
+        # Subtle textured grid background to test blending quality
+        frame_bgr[:, ::32, :] = np.clip(frame_bgr[:, ::32, :].astype(int) + 15, 0, 255).astype(np.uint8)
+        frame_bgr[::32, :, :] = np.clip(frame_bgr[::32, :, :].astype(int) + 15, 0, 255).astype(np.uint8)
+
+        # 3 stars: small static, medium growing, large moving
+        s1 = transform_bgra(star_gold, scale=0.22, angle_deg=0)
+        s2 = transform_bgra(star_gold, scale=0.18 + 0.55 * t, angle_deg=0)
+        s3 = transform_bgra(star_red, scale=0.55 - 0.25 * t, angle_deg=120 * t)
+        frame_bgr = overlay_bgra(frame_bgr, s1, int(width * 0.18), int(height * 0.28))
+        frame_bgr = overlay_bgra(frame_bgr, s2, int(width * (0.35 + 0.40 * t)), int(height * 0.55))
+        frame_bgr = overlay_bgra(frame_bgr, s3, int(width * (0.80 - 0.50 * t)), int(height * 0.72))
+
+        writer.append_data(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
 
     writer.close()
     return output_path
