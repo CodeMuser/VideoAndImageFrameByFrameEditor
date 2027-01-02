@@ -1,6 +1,5 @@
-import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
@@ -11,8 +10,51 @@ def hex_to_bgr(hex_color: str) -> Tuple[int, int, int]:
     return (int(hex_color[4:6], 16), int(hex_color[2:4], 16), int(hex_color[0:2], 16))
 
 
+def enable_opencl(flag: bool = True) -> bool:
+    """Safely enable or disable OpenCV OpenCL (can offload template/filter ops on Intel GPUs)."""
+    try:
+        if cv2.ocl.haveOpenCL():
+            cv2.ocl.setUseOpenCL(bool(flag))
+            return cv2.ocl.useOpenCL()
+    except Exception:
+        pass
+    return False
+
+
+def get_device_report() -> Dict[str, bool]:
+    """Detect available compute backends without crashing if optional libraries are missing."""
+    report = {"cuda": False, "xpu": False, "opencl": False, "openvino": False}
+    try:
+        import torch
+        report["cuda"] = bool(torch.cuda.is_available())
+        report["xpu"] = bool(hasattr(torch, "xpu") and torch.xpu.is_available())
+    except Exception:
+        pass
+    try:
+        report["opencl"] = bool(cv2.ocl.haveOpenCL())
+    except Exception:
+        pass
+    try:
+        import openvino  # noqa: F401
+        report["openvino"] = True
+    except Exception:
+        pass
+    return report
+
+
+def get_torch_device(pref: str = "auto") -> str:
+    """Choose PyTorch device ('cuda', 'xpu', or 'cpu')."""
+    if pref and pref != "auto":
+        return pref
+    rep = get_device_report()
+    if rep["cuda"]:
+        return "cuda"
+    if rep["xpu"]:
+        return "xpu"
+    return "cpu"
+
+
 def rotate_bgra(img_bgra: np.ndarray, angle_deg: float) -> np.ndarray:
-    """Rotate a BGRA image without clipping corners."""
     if abs(angle_deg % 360) < 0.01:
         return img_bgra
     h, w = img_bgra.shape[:2]
@@ -34,7 +76,6 @@ def rotate_bgra(img_bgra: np.ndarray, angle_deg: float) -> np.ndarray:
 
 
 def _nms_boxes(detections: List[dict], iou_thresh: float = 0.30) -> List[dict]:
-    """Non-Maximum Suppression to keep multiple distinct objects without overlapping duplicates."""
     if not detections:
         return []
     detections = sorted(detections, key=lambda d: d["score"], reverse=True)
@@ -47,11 +88,9 @@ def _nms_boxes(detections: List[dict], iou_thresh: float = 0.30) -> List[dict]:
             kx1, ky1, kx2, ky2 = k["box"]
             ix1, iy1 = max(x1, kx1), max(y1, ky1)
             ix2, iy2 = min(x2, kx2), min(y2, ky2)
-            iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
-            inter = iw * ih
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
             area_k = max(1, (kx2 - kx1) * (ky2 - ky1))
-            iou = inter / float(area_c + area_k - inter + 1e-6)
-            if iou > iou_thresh:
+            if inter / float(area_c + area_k - inter + 1e-6) > iou_thresh:
                 overlap = True
                 break
         if not overlap:
@@ -73,7 +112,7 @@ class TemplateRemoveRule:
     min_scale: float = 0.15
     max_scale: float = 1.50
     scale_steps: int = 16
-    rotation_steps: int = 1      # 1 = 0 deg only; e.g. 8 = check every 45 deg
+    rotation_steps: int = 1
     threshold: float = 0.68
     nms_iou: float = 0.30
     search_downscale: float = 0.70
@@ -98,19 +137,21 @@ class ColorRemoveRule:
 class AIRemoveRule:
     rule_id: str
     name: str
-    prompts: List[str]           # e.g., ["person", "logo", "car", "star"]
+    prompts: List[str]
     start_frame: int
     end_frame: int
     confidence: float = 0.25
-    use_sam2: bool = True        # Tight pixel masks via SAM 2
+    use_sam2: bool = False       # Off by default: SAM 2 on CPU/iGPU is usually the slowest step
+    imgsz: int = 416             # 320 or 416 is much faster than 640 for medium/large objects
+    detect_every_n: int = 1      # 2 or 3 reuses detections between frames during Step 1 scan
+    device_pref: str = "auto"    # "auto", "cpu", "xpu", or "cuda"
 
 
 # ---------------------------------------------------------------------------
-# 1. Multi-Instance Multi-Scale + Multi-Rotation Template Detector
+# 1. Multi-Instance Template Detector
 # ---------------------------------------------------------------------------
 
 def detect_template_mask(frame_bgr: np.ndarray, rule: TemplateRemoveRule) -> Tuple[np.ndarray, List[dict]]:
-    """Detect MULTIPLE instances (small and big) of a graphic/shape/logo using NMS."""
     fh, fw = frame_bgr.shape[:2]
     mask = np.zeros((fh, fw), dtype=np.uint8)
 
@@ -121,7 +162,6 @@ def detect_template_mask(frame_bgr: np.ndarray, rule: TemplateRemoveRule) -> Tup
         else frame_bgr
     )
     sfh, sfw = sframe.shape[:2]
-
     angles = (
         [0.0]
         if rule.rotation_steps <= 1
@@ -156,7 +196,6 @@ def detect_template_mask(frame_bgr: np.ndarray, rule: TemplateRemoveRule) -> Tup
                 raw = cv2.matchTemplate(sframe, t_res, cv2.TM_CCOEFF_NORMED)
                 score_map = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
 
-            # Fast local-maxima peak extraction so multiple instances are detected cleanly
             dilated = cv2.dilate(score_map, peak_kernel)
             ys, xs = np.where((score_map == dilated) & (score_map >= rule.threshold))
 
@@ -177,7 +216,6 @@ def detect_template_mask(frame_bgr: np.ndarray, rule: TemplateRemoveRule) -> Tup
                 })
 
     kept = _nms_boxes(candidates, iou_thresh=rule.nms_iou)[: rule.max_instances]
-
     for det in kept:
         x1, y1, x2, y2 = det["box"]
         full_w, full_h = det["full_size"]
@@ -187,16 +225,14 @@ def detect_template_mask(frame_bgr: np.ndarray, rule: TemplateRemoveRule) -> Tup
             mask[y1:y2, x1:x2] = cv2.bitwise_or(mask[y1:y2, x1:x2], patch)
         else:
             mask[y1:y2, x1:x2] = 255
-
     return mask, kept
 
 
 # ---------------------------------------------------------------------------
-# 2. Multi-Instance Color Detector (Any Size / Rotation)
+# 2. Multi-Instance Color Detector
 # ---------------------------------------------------------------------------
 
 def detect_color_mask(frame_bgr: np.ndarray, rule: ColorRemoveRule) -> Tuple[np.ndarray, List[dict]]:
-    """Detect all regions matching a color across small and large sizes."""
     target_bgr = np.uint8([[list(hex_to_bgr(rule.hex_color))]])
     h, s, v = [int(c) for c in cv2.cvtColor(target_bgr, cv2.COLOR_BGR2HSV)[0][0]]
 
@@ -206,13 +242,15 @@ def detect_color_mask(frame_bgr: np.ndarray, rule: ColorRemoveRule) -> Tuple[np.
     h_lo, h_hi = h - rule.hue_tol, h + rule.hue_tol
 
     if h_lo < 0:
-        m1 = cv2.inRange(hsv, (0, s_lo, v_lo), (h_hi, s_hi, v_hi))
-        m2 = cv2.inRange(hsv, (180 + h_lo, s_lo, v_lo), (179, s_hi, v_hi))
-        raw = cv2.bitwise_or(m1, m2)
+        raw = cv2.bitwise_or(
+            cv2.inRange(hsv, (0, s_lo, v_lo), (h_hi, s_hi, v_hi)),
+            cv2.inRange(hsv, (180 + h_lo, s_lo, v_lo), (179, s_hi, v_hi)),
+        )
     elif h_hi > 179:
-        m1 = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (179, s_hi, v_hi))
-        m2 = cv2.inRange(hsv, (0, s_lo, v_lo), (h_hi - 180, s_hi, v_hi))
-        raw = cv2.bitwise_or(m1, m2)
+        raw = cv2.bitwise_or(
+            cv2.inRange(hsv, (h_lo, s_lo, v_lo), (179, s_hi, v_hi)),
+            cv2.inRange(hsv, (0, s_lo, v_lo), (h_hi - 180, s_hi, v_hi)),
+        )
     else:
         raw = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))
 
@@ -225,12 +263,11 @@ def detect_color_mask(frame_bgr: np.ndarray, rule: ColorRemoveRule) -> Tuple[np.
             cv2.drawContours(mask, [cnt], -1, 255, -1)
             x, y, w, h_box = cv2.boundingRect(cnt)
             detections.append({"box": (x, y, x + w, y + h_box), "score": 1.0, "label": rule.name})
-
     return mask, detections
 
 
 # ---------------------------------------------------------------------------
-# 3. AI Open-Vocabulary Multi-Object Detector (YOLO-World + SAM 2)
+# 3. AI Object Detector (YOLO-World + Optional SAM 2)
 # ---------------------------------------------------------------------------
 
 _AI_MODEL_CACHE = {}
@@ -259,16 +296,23 @@ def _get_sam2():
 
 
 def detect_ai_mask(frame_bgr: np.ndarray, rule: AIRemoveRule) -> Tuple[np.ndarray, List[dict]]:
-    """Detect multiple real-world objects by text prompt and refine with SAM 2 pixel masks."""
     fh, fw = frame_bgr.shape[:2]
     mask = np.zeros((fh, fw), dtype=np.uint8)
     prompts = [p.strip() for p in rule.prompts if p.strip()]
     if not prompts or not is_ultralytics_available():
         return mask, []
 
+    dev = get_torch_device(getattr(rule, "device_pref", "auto"))
+    imgsz = int(getattr(rule, "imgsz", 416))
+
     detector = _get_yolo_world()
     detector.set_classes(prompts)
-    res = detector.predict(frame_bgr, conf=rule.confidence, verbose=False)[0]
+    try:
+        res = detector.predict(frame_bgr, conf=rule.confidence, imgsz=imgsz, device=dev, verbose=False)[0]
+    except Exception:
+        # Safe fallback to CPU if an Intel XPU op or driver call fails
+        dev = "cpu"
+        res = detector.predict(frame_bgr, conf=rule.confidence, imgsz=imgsz, device="cpu", verbose=False)[0]
 
     if res.boxes is None or len(res.boxes) == 0:
         return mask, []
@@ -295,7 +339,7 @@ def detect_ai_mask(frame_bgr: np.ndarray, rule: AIRemoveRule) -> Tuple[np.ndarra
     if rule.use_sam2:
         try:
             sam = _get_sam2()
-            sam_res = sam.predict(frame_bgr, bboxes=prompt_boxes, verbose=False)[0]
+            sam_res = sam.predict(frame_bgr, bboxes=prompt_boxes, device=dev, verbose=False)[0]
             if sam_res.masks is not None:
                 for m_tensor in sam_res.masks.data:
                     m_np = (m_tensor.cpu().numpy() > 0.5).astype(np.uint8) * 255
@@ -304,9 +348,8 @@ def detect_ai_mask(frame_bgr: np.ndarray, rule: AIRemoveRule) -> Tuple[np.ndarra
                     mask = cv2.bitwise_or(mask, m_np)
                 return mask, detections
         except Exception:
-            pass  # Fall back to bounding-box masks if SAM 2 fails
+            pass
 
     for x1, y1, x2, y2 in prompt_boxes:
         mask[y1:y2, x1:x2] = 255
-
     return mask, detections

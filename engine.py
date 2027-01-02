@@ -1,15 +1,14 @@
 import math
 import os
-import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Union
 
 import cv2
 import imageio
-import imageio_ffmpeg
 import numpy as np
 
+from audio_engine import AudioConfig, SFXEvent, mix_audio_and_mux
 from detectors import (
     AIRemoveRule,
     ColorRemoveRule,
@@ -139,9 +138,33 @@ class AddLayer:
     easing: str = "Linear"
     edge_softness: int = 1
     enabled: bool = True
+    # Attached sound effect (triggered at start_frame + offset)
+    sfx_mode: str = "None"
+    sfx_path: Optional[str] = None
+    sfx_volume: float = 1.0
+    sfx_offset_sec: float = 0.0
 
 
 RemoveRule = Union[TemplateRemoveRule, ColorRemoveRule, AIRemoveRule]
+
+
+def collect_sfx_from_layers(add_layers: List[AddLayer], fps: float) -> List[SFXEvent]:
+    """Convert enabled AddLayers with attached audio into time-aligned SFXEvent entries."""
+    safe_fps = max(1.0, float(fps))
+    events: List[SFXEvent] = []
+    for layer in add_layers:
+        if not layer.enabled or layer.sfx_mode == "None" or not layer.sfx_path:
+            continue
+        trigger_sec = max(0.0, (layer.start_frame / safe_fps) + layer.sfx_offset_sec)
+        events.append(
+            SFXEvent(
+                audio_path=layer.sfx_path,
+                start_time_sec=trigger_sec,
+                volume=layer.sfx_volume,
+                label=layer.name,
+            )
+        )
+    return events
 
 
 def process_single_frame(
@@ -155,12 +178,7 @@ def process_single_frame(
     show_add_guides: bool = False,
     selected_add_id: Optional[str] = None,
 ) -> np.ndarray:
-    """
-    Full frame-by-frame pipeline:
-      1. Run all active removal rules -> combine all small/big instance masks.
-      2. Reconstruct & seamlessly blend background.
-      3. Composite all enabled dynamic Add layers in stack order.
-    """
+    """Run all active removal rules, blend background, then composite all Add layers."""
     out = frame_bgr.copy()
     fh, fw = out.shape[:2]
 
@@ -185,7 +203,6 @@ def process_single_frame(
 
     if np.any(combined_mask):
         if show_removal_debug:
-            # Red translucent mask + green boxes showing every detected small/big instance
             red_layer = out.copy()
             red_layer[combined_mask > 0] = (0, 0, 255)
             out = cv2.addWeighted(out, 0.55, red_layer, 0.45, 0)
@@ -230,7 +247,6 @@ def process_single_frame(
             edge_softness=layer.edge_softness,
         )
 
-        # Draw interactive placement markers & trajectory arrows in preview mode
         if show_add_guides:
             is_sel = layer.layer_id == selected_add_id
             color = (0, 255, 255) if is_sel else (255, 220, 120)
@@ -253,7 +269,7 @@ def process_single_frame(
 
 
 # ---------------------------------------------------------------------------
-# Video I/O + Automatic Audio Preservation
+# Video I/O + Multi-Track Audio Render
 # ---------------------------------------------------------------------------
 
 def get_video_info(video_path: str) -> dict:
@@ -276,34 +292,12 @@ def read_single_frame(video_path: str, frame_idx: int) -> Optional[np.ndarray]:
     return frame if ok else None
 
 
-def _mux_audio_from_source(silent_video: str, source_video: str, final_output: str) -> str:
-    """Copy audio stream from source_video into final_output using bundled FFmpeg."""
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i", silent_video,
-        "-i", source_video,
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-map", "0:v:0",
-        "-map", "1:a:0?",
-        "-shortest",
-        final_output,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode == 0 and os.path.exists(final_output) and os.path.getsize(final_output) > 0:
-        os.remove(silent_video)
-        return final_output
-    os.replace(silent_video, final_output)
-    return final_output
-
-
 def render_video(
     input_path: str,
     output_path: str,
     frame_fn: Callable[[np.ndarray, int], np.ndarray],
-    preserve_audio: bool = True,
+    audio_cfg: Optional[AudioConfig] = None,
+    sfx_events: Optional[List[SFXEvent]] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> str:
     cap = cv2.VideoCapture(input_path)
@@ -328,14 +322,19 @@ def render_video(
         cap.release()
         writer.close()
 
-    if preserve_audio:
-        return _mux_audio_from_source(tmp_silent, input_path, output_path)
-    os.replace(tmp_silent, output_path)
-    return output_path
+    return mix_audio_and_mux(
+        silent_video=tmp_silent,
+        source_video=input_path,
+        final_output=output_path,
+        audio_cfg=audio_cfg,
+        sfx_events=sfx_events,
+    )
 
 
-def generate_multi_star_demo_video(output_path: str, width: int = 640, height: int = 360, fps: int = 30, seconds: int = 4) -> str:
-    """Create a test video with 3 stars of different sizes moving/growing across a textured background."""
+def generate_multi_star_demo_video(
+    output_path: str, width: int = 640, height: int = 360, fps: int = 30, seconds: int = 4
+) -> str:
+    """Create a test video with 3 stars of varying sizes over a textured grid."""
     total_frames = fps * seconds
     writer = imageio.get_writer(output_path, fps=fps, codec="libx264", quality=8, macro_block_size=None)
     xg = np.linspace(0, 1, width, dtype=np.float32)
@@ -352,11 +351,9 @@ def generate_multi_star_demo_video(output_path: str, width: int = 640, height: i
         b = np.clip(115 + 55 * (1 - xv), 0, 255).astype(np.uint8)
         frame_bgr = np.stack([b, g, r], axis=-1)
 
-        # Subtle textured grid background to test blending quality
         frame_bgr[:, ::32, :] = np.clip(frame_bgr[:, ::32, :].astype(int) + 15, 0, 255).astype(np.uint8)
         frame_bgr[::32, :, :] = np.clip(frame_bgr[::32, :, :].astype(int) + 15, 0, 255).astype(np.uint8)
 
-        # 3 stars: small static, medium growing, large moving
         s1 = transform_bgra(star_gold, scale=0.22, angle_deg=0)
         s2 = transform_bgra(star_gold, scale=0.18 + 0.55 * t, angle_deg=0)
         s3 = transform_bgra(star_red, scale=0.55 - 0.25 * t, angle_deg=120 * t)
